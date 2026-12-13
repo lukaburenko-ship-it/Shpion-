@@ -1,12 +1,12 @@
 import os
 import html
+import time
 import random
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import telebot
 from telebot import types
 
-# Токен берется из настроек Render (Environment Variables -> BOT_TOKEN)
 TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "1296990482"))
 
@@ -17,7 +17,6 @@ bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 
 # --- БАЗА СЛОВ ---
 LOCATIONS = [
-    # Твои новые локации
     "Нудистский пляж", "Туалет в плацкарте", "Стриптиз-клуб", "Кабинет проктолога",
     "Секонд-хенд в день завоза", "Баня / Сауна", "Шаурмечная у вокзала",
     "Маршрутка в час пик", "Секс-шоп", "Очередь в поликлинике", "Сельская дискотека",
@@ -25,7 +24,6 @@ LOCATIONS = [
     "Школьная раздевалка", "Ломбард", "Биотуалет на концерте", "Аквапарк",
     "Караоке-бар", "Свадьба", "Кладбище ночью", "Детский утренник", "Качалка",
     "Тату-салон", "МакДональдс в 3 ночи",
-    # Годные из прошлого пака (без дублей)
     "Таможня на границе", "Свидание вслепую", "Съемки фильма", "Подпольное казино",
     "Вписка на хате", "Собеседование на работу", "Пункт приема металлолома",
     "Аукцион", "Допрос в полиции", "Рехаб", "Пейнтбол", "Секта", "Похороны",
@@ -44,7 +42,7 @@ MEMES_OBJECTS = [
     "Бомж", "Унитаз", "Виагра", "Прыщ", "Кредит"
 ]
 
-CUSTOM_WORDS = []  # Сюда падают слова, добавленные через бота
+CUSTOM_WORDS = []
 
 # --- СОСТОЯНИЕ ИГРЫ ---
 players = {}       # {user_id: "Имя"}
@@ -54,9 +52,9 @@ used_words = set() # Использованные слова
 game_number = 0
 
 settings = {
-    "target_players": 4,  # Сколько людей должно играть
-    "spies_count": 1,     # 1 или 2 шпиона
-    "mode": "all"         # all | locations | memes
+    "target_players": 4,
+    "spies_count": 1,
+    "mode": "all"  # all | locations | memes
 }
 
 MODE_NAMES = {
@@ -68,31 +66,8 @@ MODE_NAMES = {
 MENU_BUTTONS = {"🎲 Новая игра", "⚙️ Настройки", "👥 Лобби", "➕ Добавить слово"}
 
 
-# --- МИНИ-СЕРВЕР ДЛЯ RENDER (чтобы не падал по таймауту порта) ---
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Spy Bot is alive!")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        pass  # Не засоряем логи Render
-
-
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    print(f"Health-сервер запущен на порту {port}")
-    server.serve_forever()
-
-
 # --- ЛОГИКА СЛОВ И БАЛАНСА ---
 def get_active_pool():
-    # Возвращает список кортежей (слово, тип)
     pool = []
     if settings["mode"] in ("all", "locations"):
         pool.extend((w, "📍 Локация") for w in LOCATIONS)
@@ -104,9 +79,13 @@ def get_active_pool():
 
 def get_balanced_spies(player_ids, num_spies):
     global spy_bag
-    # Не даем поставить 2 шпионов, если играет меньше 5 человек
-    max_spies = 2 if len(player_ids) >= 5 else 1
-    actual_spies = min(num_spies, max_spies)
+    actual_spies = min(num_spies, len(player_ids))
+
+    # Если шпионы вообще все — не ломаем честную очередь для обычных каток
+    if actual_spies >= len(player_ids):
+        for pid in player_ids:
+            spy_stats[pid] = spy_stats.get(pid, 0) + 1
+        return player_ids.copy()
 
     spy_bag = [pid for pid in spy_bag if pid in player_ids]
     chosen = []
@@ -146,16 +125,12 @@ def get_admin_kb():
 
 def get_settings_inline():
     kb = types.InlineKeyboardMarkup(row_width=3)
-    # Выбор количества игроков
     kb.add(
         types.InlineKeyboardButton("➖", callback_data="pl_dec"),
         types.InlineKeyboardButton(f"👥 Игроков: {settings['target_players']}", callback_data="noop"),
         types.InlineKeyboardButton("➕", callback_data="pl_inc"),
     )
-    # Выбор количества шпионов
-    spies_text = f"🕵️ Шпионов: {settings['spies_count']}"
-    kb.add(types.InlineKeyboardButton(spies_text, callback_data="toggle_spies"))
-    # Выбор пака слов
+    kb.add(types.InlineKeyboardButton(f"🕵️ Шпионов: {settings['spies_count']}", callback_data="toggle_spies"))
     kb.add(types.InlineKeyboardButton(f"📦 Пак: {MODE_NAMES[settings['mode']]}", callback_data="toggle_mode"))
     return kb
 
@@ -192,7 +167,6 @@ def launch_game(force=False):
         )
         return
 
-    # Если число игроков не совпадает с выбранным в настройках — переспрашиваем
     if not force and len(players) != settings["target_players"]:
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(
@@ -215,11 +189,15 @@ def launch_game(force=False):
         bot.send_message(ADMIN_ID, "🔄 Все слова из этого пака прокрутили! Сбрасываю историю слов.")
 
     word, word_label = random.choice(available)
-    used_words.add(word)
     game_number += 1
 
     player_ids = list(players.keys())
     spies = get_balanced_spies(player_ids, settings["spies_count"])
+
+    # Не тратим слово впустую, если шпионы вообще все
+    if len(spies) < len(player_ids):
+        used_words.add(word)
+
     first_asker = html.escape(players[random.choice(player_ids)])
     safe_word = html.escape(word)
 
@@ -227,11 +205,10 @@ def launch_game(force=False):
     for pid in player_ids:
         try:
             if pid in spies:
-                extra = "\n<i>(Всего шпионов: 2, но ты не знаешь, кто второй!)</i>" if len(spies) == 2 else ""
                 bot.send_message(
                     pid,
                     f"🎮 <b>Игра #{game_number}</b>\n\n"
-                    f"🕵️‍♂️ <b>ТЫ ШПИОН!</b>{extra}\n"
+                    f"🕵️‍♂️ <b>ТЫ ШПИОН!</b>\n"
                     f"Не спались и пойми, о чем говорят остальные.\n\n"
                     f"🎤 Первым задает вопрос: <b>{first_asker}</b>"
                 )
@@ -307,7 +284,7 @@ def admin_menu(message):
             ADMIN_ID,
             f"⚙️ <b>Настройки игры</b>\n"
             f"Слов в активном паке: <b>{len(get_active_pool())}</b>\n"
-            f"<i>(2 шпиона включаются, если играет от 5 человек)</i>",
+            f"<i>(Можно сделать шпионами хоть всех — бот не спалит)</i>",
             reply_markup=get_settings_inline()
         )
 
@@ -364,8 +341,8 @@ def handle_callbacks(call):
     elif data == "pl_dec":
         if settings["target_players"] > 3:
             settings["target_players"] -= 1
-            if settings["target_players"] < 5:
-                settings["spies_count"] = 1
+            if settings["spies_count"] > settings["target_players"]:
+                settings["spies_count"] = settings["target_players"]
         bot.answer_callback_query(call.id, f"Игроков: {settings['target_players']}")
         try:
             bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_settings_inline())
@@ -373,7 +350,10 @@ def handle_callbacks(call):
             pass
 
     elif data == "toggle_spies":
-        settings["spies_count"] = 2 if settings["spies_count"] == 1 else 1
+        settings["spies_count"] = (
+            1 if settings["spies_count"] >= settings["target_players"]
+            else settings["spies_count"] + 1
+        )
         bot.answer_callback_query(call.id, f"Шпионов: {settings['spies_count']}")
         try:
             bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_settings_inline())
@@ -389,7 +369,7 @@ def handle_callbacks(call):
             bot.edit_message_text(
                 f"⚙️ <b>Настройки игры</b>\n"
                 f"Слов в активном паке: <b>{len(get_active_pool())}</b>\n"
-                f"<i>(2 шпиона включаются, если играет от 5 человек)</i>",
+                f"<i>(Можно сделать шпионами хоть всех — бот не спалит)</i>",
                 call.message.chat.id,
                 call.message.message_id,
                 reply_markup=get_settings_inline()
@@ -435,10 +415,71 @@ def handle_callbacks(call):
         bot.send_message(ADMIN_ID, lobby_text, reply_markup=kb)
 
 
+# --- СЕРВЕР ДЛЯ RENDER (WEBHOOK + HEALTHCHECK) ---
+WEBHOOK_PATH = f"/{TOKEN}"
+
+
+def process_update_async(raw_body):
+    try:
+        update = types.Update.de_json(raw_body.decode("utf-8"))
+        if update:
+            bot.process_new_updates([update])
+    except Exception as e:
+        print(f"Ошибка обработки апдейта: {e}")
+
+
+class WebhookHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Spy Bot is alive!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path != WEBHOOK_PATH:
+            self.send_response(403)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+
+        # Сразу отдаем 200 OK Телеге, чтобы не было таймаутов и повторов
+        self.send_response(200)
+        self.end_headers()
+
+        threading.Thread(target=process_update_async, args=(body,), daemon=True).start()
+
+    def log_message(self, format, *args):
+        pass
+
+
 if __name__ == "__main__":
-    # 1. Запускаем фоновый HTTP-сервер для Render
-    threading.Thread(target=start_health_server, daemon=True).start()
-    # 2. Чистим старые вебхуки и запускаем бота
-    bot.remove_webhook()
-    print("Бот Шпион запущен!")
-    bot.infinity_polling(skip_pending=True, timeout=60, long_polling_timeout=60)
+    render_url = os.environ.get("RENDER_EXTERNAL_URL")
+
+    if render_url:
+        port = int(os.environ.get("PORT", 10000))
+        webhook_url = f"{render_url.rstrip('/')}{WEBHOOK_PATH}"
+        server = ThreadingHTTPServer(("0.0.0.0", port), WebhookHandler)
+
+        def setup_webhook():
+            time.sleep(1)
+            try:
+                info = bot.get_webhook_info()
+                if info.url != webhook_url:
+                    bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+                print(f"Webhook активен: {render_url}")
+            except Exception as e:
+                print(f"Ошибка установки вебхука: {e}")
+
+        threading.Thread(target=setup_webhook, daemon=True).start()
+        print(f"Бот Шпион запущен на Render (порт {port}, режим Webhook)!")
+        server.serve_forever()
+    else:
+        # Фолбэк для локального запуска (например, в Termux)
+        bot.remove_webhook()
+        print("Бот Шпион запущен локально (режим Polling)!")
+        bot.infinity_polling(skip_pending=True, timeout=60, long_polling_timeout=60)
