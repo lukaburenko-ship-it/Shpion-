@@ -54,6 +54,7 @@ game_number = 0
 settings = {
     "target_players": 4,
     "spies_count": 1,
+    "all_spies": False,
     "mode": "all"  # all | locations | memes
 }
 
@@ -77,20 +78,21 @@ def get_active_pool():
     return pool
 
 
-def get_balanced_spies(player_ids, num_spies):
+def get_balanced_spies(player_ids, num_spies, all_spies=False):
     global spy_bag
-    actual_spies = min(num_spies, len(player_ids))
 
-    # Если шпионы вообще все — не ломаем честную очередь для обычных каток
-    if actual_spies >= len(player_ids):
+    if all_spies or num_spies >= len(player_ids):
         for pid in player_ids:
             spy_stats[pid] = spy_stats.get(pid, 0) + 1
         return player_ids.copy()
 
+    if num_spies <= 0:
+        return []
+
     spy_bag = [pid for pid in spy_bag if pid in player_ids]
     chosen = []
 
-    while len(chosen) < actual_spies:
+    while len(chosen) < num_spies:
         candidate = next((pid for pid in spy_bag if pid not in chosen), None)
         if candidate is None:
             b1 = player_ids.copy()
@@ -111,7 +113,7 @@ def get_balanced_spies(player_ids, num_spies):
     return chosen
 
 
-# --- КЛАВИАТУРЫ ---
+# --- КЛАВИАТУРЫ И ТЕКСТЫ ---
 def get_admin_kb():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add(
@@ -123,14 +125,35 @@ def get_admin_kb():
     return kb
 
 
+def get_settings_text():
+    return (
+        f"⚙️ <b>Настройки игры</b>\n"
+        f"Слов в активном паке: <b>{len(get_active_pool())}</b>\n"
+        f"<i>• Шпионов можно ставить любое число (не привязано к игрокам).\n"
+        f"• 0 шпионов = пранк, все мирные.\n"
+        f"• «Все шпионы» = шпионят вообще все в лобби.</i>"
+    )
+
+
 def get_settings_inline():
     kb = types.InlineKeyboardMarkup(row_width=3)
+    # Игроки (2..50)
     kb.add(
         types.InlineKeyboardButton("➖", callback_data="pl_dec"),
         types.InlineKeyboardButton(f"👥 Игроков: {settings['target_players']}", callback_data="noop"),
         types.InlineKeyboardButton("➕", callback_data="pl_inc"),
     )
-    kb.add(types.InlineKeyboardButton(f"🕵️ Шпионов: {settings['spies_count']}", callback_data="toggle_spies"))
+    # Шпионы (0..50, отдельно от числа игроков)
+    spies_label = "ВСЕ" if settings["all_spies"] else str(settings["spies_count"])
+    kb.add(
+        types.InlineKeyboardButton("➖", callback_data="sp_dec"),
+        types.InlineKeyboardButton(f"🕵️ Шпионов: {spies_label}", callback_data="noop"),
+        types.InlineKeyboardButton("➕", callback_data="sp_inc"),
+    )
+    # Быстрый переключатель "Все шпионы"
+    all_status = "ВКЛ ✅" if settings["all_spies"] else "ВЫКЛ"
+    kb.add(types.InlineKeyboardButton(f"😈 Все шпионы: {all_status}", callback_data="toggle_all_spies"))
+    # Пак слов
     kb.add(types.InlineKeyboardButton(f"📦 Пак: {MODE_NAMES[settings['mode']]}", callback_data="toggle_mode"))
     return kb
 
@@ -160,10 +183,10 @@ def get_lobby_text_and_kb():
 def launch_game(force=False):
     global game_number, used_words
 
-    if len(players) < 3:
+    if len(players) < 2:
         bot.send_message(
             ADMIN_ID,
-            f"⚠️ В лобби всего <b>{len(players)}</b> чел. Минимум нужно 3, пусть кенты нажмут /start."
+            f"⚠️ В лобби всего <b>{len(players)}</b> чел. Пусть кенты нажмут /start."
         )
         return
 
@@ -192,9 +215,9 @@ def launch_game(force=False):
     game_number += 1
 
     player_ids = list(players.keys())
-    spies = get_balanced_spies(player_ids, settings["spies_count"])
+    spies = get_balanced_spies(player_ids, settings["spies_count"], settings["all_spies"])
 
-    # Не тратим слово впустую, если шпионы вообще все
+    # Не сжигаем слово, если шпионы вообще все
     if len(spies) < len(player_ids):
         used_words.add(word)
 
@@ -280,13 +303,7 @@ def admin_menu(message):
         bot.send_message(ADMIN_ID, lobby_text, reply_markup=kb)
 
     elif text == "⚙️ Настройки":
-        bot.send_message(
-            ADMIN_ID,
-            f"⚙️ <b>Настройки игры</b>\n"
-            f"Слов в активном паке: <b>{len(get_active_pool())}</b>\n"
-            f"<i>(Можно сделать шпионами хоть всех — бот не спалит)</i>",
-            reply_markup=get_settings_inline()
-        )
+        bot.send_message(ADMIN_ID, get_settings_text(), reply_markup=get_settings_inline())
 
     elif text == "➕ Добавить слово":
         msg = bot.send_message(
@@ -321,6 +338,18 @@ def process_new_word(message):
     )
 
 
+def refresh_settings_msg(call):
+    try:
+        bot.edit_message_text(
+            get_settings_text(),
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=get_settings_inline()
+        )
+    except Exception:
+        pass
+
+
 @bot.callback_query_handler(func=lambda c: c.from_user.id == ADMIN_ID)
 def handle_callbacks(call):
     data = call.data
@@ -330,52 +359,43 @@ def handle_callbacks(call):
         return
 
     if data == "pl_inc":
-        if settings["target_players"] < 10:
+        if settings["target_players"] < 50:
             settings["target_players"] += 1
         bot.answer_callback_query(call.id, f"Игроков: {settings['target_players']}")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_settings_inline())
-        except Exception:
-            pass
+        refresh_settings_msg(call)
 
     elif data == "pl_dec":
-        if settings["target_players"] > 3:
+        if settings["target_players"] > 2:
             settings["target_players"] -= 1
-            if settings["spies_count"] > settings["target_players"]:
-                settings["spies_count"] = settings["target_players"]
         bot.answer_callback_query(call.id, f"Игроков: {settings['target_players']}")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_settings_inline())
-        except Exception:
-            pass
+        refresh_settings_msg(call)
 
-    elif data == "toggle_spies":
-        settings["spies_count"] = (
-            1 if settings["spies_count"] >= settings["target_players"]
-            else settings["spies_count"] + 1
-        )
+    elif data == "sp_inc":
+        settings["all_spies"] = False
+        if settings["spies_count"] < 50:
+            settings["spies_count"] += 1
         bot.answer_callback_query(call.id, f"Шпионов: {settings['spies_count']}")
-        try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_settings_inline())
-        except Exception:
-            pass
+        refresh_settings_msg(call)
+
+    elif data == "sp_dec":
+        settings["all_spies"] = False
+        if settings["spies_count"] > 0:
+            settings["spies_count"] -= 1
+        bot.answer_callback_query(call.id, f"Шпионов: {settings['spies_count']}")
+        refresh_settings_msg(call)
+
+    elif data == "toggle_all_spies":
+        settings["all_spies"] = not settings["all_spies"]
+        msg = "Все будут шпионами 😈" if settings["all_spies"] else f"Обычный режим ({settings['spies_count']} шп.)"
+        bot.answer_callback_query(call.id, msg)
+        refresh_settings_msg(call)
 
     elif data == "toggle_mode":
         order = ["all", "locations", "memes"]
         idx = (order.index(settings["mode"]) + 1) % len(order)
         settings["mode"] = order[idx]
         bot.answer_callback_query(call.id, MODE_NAMES[settings["mode"]])
-        try:
-            bot.edit_message_text(
-                f"⚙️ <b>Настройки игры</b>\n"
-                f"Слов в активном паке: <b>{len(get_active_pool())}</b>\n"
-                f"<i>(Можно сделать шпионами хоть всех — бот не спалит)</i>",
-                call.message.chat.id,
-                call.message.message_id,
-                reply_markup=get_settings_inline()
-            )
-        except Exception:
-            pass
+        refresh_settings_msg(call)
 
     elif data.startswith("kick_"):
         uid_to_kick = int(data.split("_")[1])
@@ -447,7 +467,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
 
-        # Сразу отдаем 200 OK Телеге, чтобы не было таймаутов и повторов
         self.send_response(200)
         self.end_headers()
 
@@ -479,7 +498,6 @@ if __name__ == "__main__":
         print(f"Бот Шпион запущен на Render (порт {port}, режим Webhook)!")
         server.serve_forever()
     else:
-        # Фолбэк для локального запуска (например, в Termux)
         bot.remove_webhook()
         print("Бот Шпион запущен локально (режим Polling)!")
         bot.infinity_polling(skip_pending=True, timeout=60, long_polling_timeout=60)
